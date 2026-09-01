@@ -1,0 +1,680 @@
+// ==UserScript==
+// @name         XtoB – Auto Crosspost Twitter/X → Bluesky
+// @version      1.9.0
+// @description  Auto-crossposts to Bluesky when you POST/REPOST on Twitter/X. High-quality images & videos via GraphQL. Fixed for Firefox.
+// @author       jorvex609
+// @match        https://x.com/*
+// @match        https://twitter.com/*
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_xmlhttpRequest
+// @grant        GM_notification
+// @connect      bsky.social
+// @connect      *.bsky.social
+// @connect      video.bsky.app
+// @connect      twimg.com
+// @connect      *.twimg.com
+// @connect      video.twimg.com
+// @connect      x.com
+// @connect      *.x.com
+// @connect      twitter.com
+// @connect      *.twitter.com
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+    // ========== CONFIG ==========
+    const DEFAULT_CONFIG = {
+        mode: 'auto',               // 'auto' | 'button'
+        blueskyHandle: '',
+        blueskyAppPassword: '',
+        blueskyEndpoint: 'https://bsky.social/xrpc',
+        maxPostLength: 300,
+        maxImages: 4,
+        includeAuthor: true,
+        includeOriginalLink: true
+    };
+
+    let config = { ...DEFAULT_CONFIG, ...GM_getValue('xToBConfig', {}) };
+    let repostedTweets = JSON.parse(GM_getValue('repostedTweets', '{}'));
+    let postedNewTweets = JSON.parse(GM_getValue('postedNewTweets', '{}'));
+
+    // ========== GM FETCH (CORS-safe) ==========
+    function gmFetch(url, options = {}) {
+        return new Promise((resolve, reject) => {
+            const method = (options.method || 'GET').toUpperCase();
+            const headers = options.headers || {};
+            const data = options.data || null;
+            const responseType = options.responseType || 'text';
+
+            GM_xmlhttpRequest({
+                method,
+                url,
+                headers,
+                data,
+                responseType,
+                onload: (resp) => {
+                    const ok = resp.status >= 200 && resp.status < 300;
+                    resolve({
+                        ok,
+                        status: resp.status,
+                        statusText: resp.statusText,
+                        headers: {
+                            get: (name) => {
+                                const h = resp.responseHeaders || '';
+                                const m = h.match(new RegExp(`^${name}:\\s*(.+)$`, 'im'));
+                                return m ? m[1].trim() : null;
+                            }
+                        },
+                        response: resp.response,
+                        responseText: resp.responseText,
+                        blob: async () => {
+                            if (responseType === 'blob' && resp.response instanceof Blob) {
+                                return resp.response;
+                            }
+                            return new Blob([resp.response || resp.responseText || ''], {
+                                type: (resp.responseHeaders || '').match(/content-type:\s*([^\n;]+)/i)?.[1] || 'application/octet-stream'
+                            });
+                        },
+                        json: async () => {
+                            if (responseType === 'json' && typeof resp.response === 'object') {
+                                return resp.response;
+                            }
+                            const text = resp.responseText || (typeof resp.response === 'string' ? resp.response : '');
+                            return JSON.parse(text);
+                        },
+                        text: async () => resp.responseText || (typeof resp.response === 'string' ? resp.response : '')
+                    });
+                },
+                onerror: (err) => reject(new Error(`GM_xmlhttpRequest failed: ${err.error || err}`)),
+                ontimeout: () => reject(new Error('GM_xmlhttpRequest timed out'))
+            });
+        });
+    }
+
+    function notify(title, text, timeout = 4000) {
+        try { GM_notification({ title, text: String(text).slice(0, 120), timeout }); } catch (_) {}
+        console.log(`XtoB: ${title} – ${text}`);
+    }
+
+    function hashCode(str) {
+        let hash = 0;
+        for (let i = 0; i < str.length; i++) {
+            hash = ((hash << 5) - hash) + str.charCodeAt(i);
+            hash |= 0;
+        }
+        return hash;
+    }
+
+    // ========== BLUESKY ==========
+    async function getSession() {
+        let session = GM_getValue('blueskySession', null);
+        if (session?.accessJwt && session.timestamp && (Date.now() - session.timestamp) < 50 * 60 * 1000) {
+            return session;
+        }
+
+        const creds = getCredentials();
+        if (!creds) return null;
+
+        const resp = await gmFetch(`${config.blueskyEndpoint}/com.atproto.server.createSession`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            data: JSON.stringify({ identifier: creds.handle, password: creds.password }),
+            responseType: 'json'
+        });
+
+        if (!resp.ok) {
+            const err = await resp.text();
+            throw new Error(`Bluesky login failed: ${resp.status} ${err}`);
+        }
+
+        const data = await resp.json();
+        data.timestamp = Date.now();
+        GM_setValue('blueskySession', data);
+        return data;
+    }
+
+    function getCredentials() {
+        let handle = GM_getValue('blueskyHandle', config.blueskyHandle) || '';
+        let password = GM_getValue('blueskyPassword', config.blueskyAppPassword) || '';
+
+        if (!handle || !password) {
+            handle = prompt('Bluesky handle (e.g. user.bsky.social):', handle) || '';
+            password = prompt('Bluesky app password (create at bsky.app/settings/app-passwords):', '') || '';
+            if (handle && password) {
+                GM_setValue('blueskyHandle', handle);
+                GM_setValue('blueskyPassword', password);
+                config.blueskyHandle = handle;
+                config.blueskyAppPassword = password;
+                GM_setValue('xToBConfig', config);
+            } else {
+                return null;
+            }
+        }
+        return { handle, password };
+    }
+
+    async function uploadBlob(session, blob) {
+        const resp = await gmFetch(`${config.blueskyEndpoint}/com.atproto.repo.uploadBlob`, {
+            method: 'POST',
+            headers: {
+                'Authorization': `Bearer ${session.accessJwt}`,
+                'Content-Type': blob.type || 'application/octet-stream'
+            },
+            data: blob,
+            responseType: 'json'          // IMPORTANT: response is JSON
+        });
+
+        if (!resp.ok) {
+            const err = await resp.text();
+            throw new Error(`Upload failed: ${resp.status} ${err}`);
+        }
+        const json = await resp.json();
+        return json.blob;
+    }
+
+    async function createBlueskyPost(session, text, images = [], videoBlob = null) {
+        const record = {
+            $type: 'app.bsky.feed.post',
+            text,
+            createdAt: new Date().toISOString()
+        };
+
+        // Link facets
+        const facets = [];
+        const urlRegex = /(https?:\/\/[^\s]+)/g;
+        let match;
+        while ((match = urlRegex.exec(text)) !== null) {
+            const byteStart = new TextEncoder().encode(text.substring(0, match.index)).length;
+            const byteEnd = new TextEncoder().encode(text.substring(0, match.index + match[0].length)).length;
+            facets.push({
+                index: { byteStart, byteEnd },
+                features: [{ $type: 'app.bsky.richtext.facet#link', uri: match[0] }]
+            });
+        }
+        if (facets.length) record.facets = facets;
+
+        if (videoBlob) {
+            record.embed = {
+                $type: 'app.bsky.embed.video',
+                video: videoBlob,
+                alt: ''
+            };
+        } else if (images.length) {
+            record.embed = {
+                $type: 'app.bsky.embed.images',
+                images: images.map(img => ({ alt: '', image: img }))
+            };
+        }
+
+        const resp = await gmFetch(`${config.blueskyEndpoint}/com.atproto.repo.createRecord`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${session.accessJwt}`
+            },
+            data: JSON.stringify({
+                repo: session.did,
+                collection: 'app.bsky.feed.post',
+                record
+            }),
+            responseType: 'json'
+        });
+
+        if (!resp.ok) {
+            const err = await resp.text();
+            throw new Error(`Post failed: ${resp.status} ${err}`);
+        }
+        return await resp.json();
+    }
+
+    // ========== GRAPHQL MEDIA EXTRACTION (high quality) ==========
+    async function fetchTweetJson(statusId) {
+        const host = location.hostname;
+        const base_url = `https://${host}/i/api/graphql/2ICDjqPd81tulZcYrtpTuQ/TweetResultByRestId`;
+
+        const variables = {
+            tweetId: statusId,
+            with_rux_injections: false,
+            includePromotedContent: true,
+            withCommunity: true,
+            withQuickPromoteEligibilityTweetFields: true,
+            withBirdwatchNotes: true,
+            withVoice: true,
+            withV2Timeline: true
+        };
+
+        const features = {
+            articles_preview_enabled: true,
+            c9s_tweet_anatomy_moderator_badge_enabled: true,
+            communities_web_enable_tweet_community_results_fetch: false,
+            creator_subscriptions_quote_tweet_preview_enabled: false,
+            creator_subscriptions_tweet_preview_api_enabled: false,
+            freedom_of_speech_not_reach_fetch_enabled: true,
+            graphql_is_translatable_rweb_tweet_is_translatable_enabled: true,
+            longform_notetweets_consumption_enabled: false,
+            longform_notetweets_inline_media_enabled: true,
+            longform_notetweets_rich_text_read_enabled: false,
+            premium_content_api_read_enabled: false,
+            profile_label_improvements_pcf_label_in_post_enabled: true,
+            responsive_web_edit_tweet_api_enabled: false,
+            responsive_web_enhance_cards_enabled: false,
+            responsive_web_graphql_exclude_directive_enabled: false,
+            responsive_web_graphql_skip_user_profile_image_extensions_enabled: false,
+            responsive_web_graphql_timeline_navigation_enabled: false,
+            responsive_web_grok_analysis_button_from_backend: false,
+            responsive_web_grok_analyze_button_fetch_trends_enabled: false,
+            responsive_web_grok_analyze_post_followups_enabled: false,
+            responsive_web_grok_image_annotation_enabled: false,
+            responsive_web_grok_share_attachment_enabled: false,
+            responsive_web_grok_show_grok_translated_post: false,
+            responsive_web_jetfuel_frame: false,
+            responsive_web_media_download_video_enabled: false,
+            responsive_web_twitter_article_tweet_consumption_enabled: true,
+            rweb_tipjar_consumption_enabled: true,
+            rweb_video_screen_enabled: false,
+            standardized_nudges_misinfo: true,
+            tweet_awards_web_tipping_enabled: false,
+            tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled: true,
+            tweetypie_unmention_optimization_enabled: false,
+            verified_phone_label_enabled: false,
+            view_counts_everywhere_api_enabled: true
+        };
+
+        const url = `${base_url}?variables=${encodeURIComponent(JSON.stringify(variables))}&features=${encodeURIComponent(JSON.stringify(features))}`;
+
+        const cookies = Object.fromEntries(
+            document.cookie.split(';').map(c => {
+                const [k, ...v] = c.trim().split('=');
+                return [k, v.join('=')];
+            })
+        );
+
+        const headers = {
+            'authorization': 'Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA',
+            'x-twitter-active-user': 'yes',
+            'x-twitter-client-language': cookies.lang || 'en',
+            'x-csrf-token': cookies.ct0 || ''
+        };
+        if (cookies.ct0?.length === 32) headers['x-guest-token'] = cookies.gt;
+
+        const resp = await gmFetch(url, { headers, responseType: 'json' });
+        if (!resp.ok) throw new Error(`Tweet JSON fetch failed: ${resp.status}`);
+
+        const data = await resp.json();
+        const result = data?.data?.tweetResult?.result;
+        return result?.tweet || result;
+    }
+
+    async function getBestMedia(statusId, fallbackElement = null) {
+        try {
+            const json = await fetchTweetJson(statusId);
+            const tweet = json.legacy || json;
+            const user = json.core?.user_results?.result?.legacy;
+            const medias = tweet.extended_entities?.media || [];
+
+            const images = [];
+            let videoUrl = null;
+
+            for (const media of medias) {
+                if (media.type === 'photo') {
+                    images.push(media.media_url_https + ':orig');
+                } else if ((media.type === 'video' || media.type === 'animated_gif') && !videoUrl) {
+                    const variants = (media.video_info?.variants || [])
+                        .filter(v => v.content_type === 'video/mp4')
+                        .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+                    if (variants.length) videoUrl = variants[0].url;
+                }
+            }
+
+            return {
+                text: (tweet.full_text || '').replace(/\s*https:\/\/t\.co\/\w+/g, '').trim(),
+                author: user?.screen_name ? '@' + user.screen_name : '',
+                link: `https://x.com/i/web/status/${statusId}`,
+                images: images.slice(0, config.maxImages),
+                videoUrl
+            };
+        } catch (e) {
+            console.warn('XtoB: GraphQL failed, falling back to DOM', e);
+            if (fallbackElement) return extractTweetDataDOM(fallbackElement);
+            return null;
+        }
+    }
+
+    // Fallback DOM extractor (kept for safety)
+    function extractTweetDataDOM(tweetElement) {
+        try {
+            const text = tweetElement.querySelector('[data-testid="tweetText"]')?.innerText?.trim() || '';
+            let authorHandle = '';
+            const userLink = tweetElement.querySelector('[data-testid="User-Name"] a[href^="/"]');
+            if (userLink) {
+                const parts = userLink.getAttribute('href').split('/').filter(Boolean);
+                if (parts.length) authorHandle = '@' + parts[0];
+            }
+            const timeEl = tweetElement.querySelector('time');
+            const link = timeEl?.closest('a')?.href || '';
+
+            const images = [];
+            tweetElement.querySelectorAll('[data-testid="tweetPhoto"] img').forEach(img => {
+                const src = img.src || img.getAttribute('src');
+                if (src && !src.includes('profile_images') && !src.includes('emoji')) {
+                    images.push(src.replace(/name=(small|medium|thumb|large|900x900)/, 'name=orig'));
+                }
+            });
+
+            let videoUrl = null;
+            const video = tweetElement.querySelector('video');
+            if (video) videoUrl = video.currentSrc || video.src || video.querySelector('source')?.src;
+
+            return { text, author: authorHandle, link, images: [...new Set(images)].slice(0, 4), videoUrl };
+        } catch (e) {
+            console.error('XtoB: DOM extract error', e);
+            return null;
+        }
+    }
+
+    function formatPostText(tweetText, authorHandle = '', originalLink = '') {
+        const authorPart = config.includeAuthor && authorHandle ? `${authorHandle}\n\n` : '';
+        const linkPart = config.includeOriginalLink && originalLink ? `\n\n${originalLink}` : '';
+        const maxLen = config.maxPostLength;
+
+        let body = tweetText || '';
+        let final = authorPart + body;
+
+        if (final.length + linkPart.length <= maxLen) return final + linkPart;
+
+        const available = maxLen - linkPart.length - 3;
+        if (available < 20) return body.slice(0, maxLen - 3) + '...';
+        return (authorPart + body).slice(0, available) + '...' + linkPart;
+    }
+
+    async function fetchMediaBlob(url) {
+        const resp = await gmFetch(url, { responseType: 'blob' });
+        if (!resp.ok) throw new Error(`Media fetch failed: ${resp.status}`);
+        const blob = await resp.blob();
+        if (!(blob instanceof Blob) || blob.size === 0) throw new Error('Empty media blob');
+        return blob;
+    }
+
+    // ========== MAIN CROSSPOST ==========
+    async function crosspostToBluesky(content, isNewPost = false) {
+        let data;
+
+        if (isNewPost) {
+            data = { text: content, author: '', link: '', images: [], videoUrl: null };
+        } else {
+            // Try to get status id
+            let statusId = null;
+            const link = content.querySelector?.('time')?.closest('a')?.href ||
+                         content.querySelector?.('a[href*="/status/"]')?.href;
+            if (link) {
+                const m = link.match(/status\/(\d+)/);
+                if (m) statusId = m[1];
+            }
+
+            if (statusId) {
+                data = await getBestMedia(statusId, content);
+            } else {
+                data = extractTweetDataDOM(content);
+            }
+        }
+
+        if (!data) {
+            console.warn('XtoB: no data extracted');
+            return false;
+        }
+
+        const postId = isNewPost
+            ? `new-${Math.abs(hashCode(data.text))}-${Date.now()}`
+            : (data.link || `unknown-${Date.now()}`);
+
+        if (!isNewPost && data.link && repostedTweets[data.link]) {
+            console.log('XtoB: already posted', data.link);
+            return true;
+        }
+        if (isNewPost && postedNewTweets[postId]) return true;
+
+        const postText = formatPostText(data.text, data.author, data.link);
+        if (!postText.trim() && !data.images.length && !data.videoUrl) {
+            console.warn('XtoB: nothing to post');
+            return false;
+        }
+
+        try {
+            const session = await getSession();
+            if (!session) throw new Error('No Bluesky session');
+
+            // Upload images
+            const uploadedImages = [];
+            for (const imgUrl of (data.images || []).slice(0, config.maxImages)) {
+                try {
+                    const blob = await fetchMediaBlob(imgUrl);
+                    if (blob.size > 2_000_000) {
+                        console.warn('XtoB: image > 2 MB, skipping');
+                        continue;
+                    }
+                    uploadedImages.push(await uploadBlob(session, blob));
+                } catch (e) {
+                    console.warn('XtoB: image upload failed', imgUrl, e.message);
+                }
+            }
+
+            // Upload video (simple method)
+            let videoBlob = null;
+            if (data.videoUrl && uploadedImages.length === 0) {
+                try {
+                    console.log('XtoB: fetching video…');
+                    const blob = await fetchMediaBlob(data.videoUrl);
+                    const sizeMb = (blob.size / 1024 / 1024).toFixed(1);
+                    console.log(`XtoB: video ${sizeMb} MB`);
+
+                    if (blob.size <= 100 * 1024 * 1024) {
+                        const typed = blob.type?.startsWith('video/') ? blob : new Blob([blob], { type: 'video/mp4' });
+                        videoBlob = await uploadBlob(session, typed);
+                        console.log('XtoB: video uploaded');
+                    }
+                } catch (e) {
+                    console.warn('XtoB: video failed (non-fatal)', e.message);
+                }
+            }
+
+            await createBlueskyPost(session, postText, uploadedImages, videoBlob);
+
+            if (isNewPost) {
+                postedNewTweets[postId] = true;
+                GM_setValue('postedNewTweets', JSON.stringify(postedNewTweets));
+            } else if (data.link) {
+                repostedTweets[data.link] = true;
+                GM_setValue('repostedTweets', JSON.stringify(repostedTweets));
+            }
+
+            notify('XtoB', 'Posted to Bluesky ✓');
+            return true;
+        } catch (e) {
+            console.error('XtoB: Crosspost failed', e);
+            notify('Bluesky Error', e.message || String(e));
+            return false;
+        }
+    }
+
+    // ========== MODES ==========
+    function setupAutoMode() {
+        function handleTweetButton(btn) {
+            if (btn.dataset.xToBHandled) return;
+            btn.dataset.xToBHandled = 'true';
+            btn.addEventListener('click', () => {
+                setTimeout(async () => {
+                    const modal = btn.closest('[role="dialog"]') || document;
+                    const textarea = modal.querySelector('[data-testid="tweetTextarea_0"], [data-testid="tweetTextarea"]');
+                    const text = textarea?.value?.trim() || textarea?.innerText?.trim() || '';
+                    if (text) await crosspostToBluesky(text, true);
+                }, 350);
+            }, true);
+        }
+
+        function handleRetweetButton(btn) {
+            if (btn.dataset.xToBHandled) return;
+            btn.dataset.xToBHandled = 'true';
+            btn.addEventListener('click', () => {
+                setTimeout(async () => {
+                    const tweet = btn.closest('article[data-testid="tweet"]') || btn.closest('[data-testid="tweet"]');
+                    if (tweet) await crosspostToBluesky(tweet, false);
+                }, 450);
+            }, true);
+        }
+
+        const observer = new MutationObserver(mutations => {
+            for (const m of mutations) {
+                for (const node of m.addedNodes) {
+                    if (node.nodeType !== 1) continue;
+                    node.querySelectorAll?.('[data-testid="tweetButton"], [data-testid="tweetButtonInline"]').forEach(handleTweetButton);
+                    node.querySelectorAll?.('[data-testid="retweet"], [data-testid="unretweet"]').forEach(handleRetweetButton);
+                    if (node.matches?.('[data-testid="tweetButton"], [data-testid="tweetButtonInline"]')) handleTweetButton(node);
+                    if (node.matches?.('[data-testid="retweet"], [data-testid="unretweet"]')) handleRetweetButton(node);
+                }
+            }
+        });
+        observer.observe(document.body, { childList: true, subtree: true });
+
+        document.querySelectorAll('[data-testid="tweetButton"], [data-testid="tweetButtonInline"]').forEach(handleTweetButton);
+        document.querySelectorAll('[data-testid="retweet"], [data-testid="unretweet"]').forEach(handleRetweetButton);
+    }
+
+    function setupButtonMode() {
+        const style = document.createElement('style');
+        style.textContent = `
+            .xtob-btn {
+                display: inline-flex; align-items: center; justify-content: center;
+                cursor: pointer; background: transparent; border: none;
+                border-radius: 9999px; padding: 4px; font-size: 18px; min-width: 32px;
+                transition: all 0.2s ease; color: inherit;
+            }
+            .xtob-btn:hover { background: rgba(29,155,240,0.1); transform: scale(1.05); }
+            .xtob-btn.posted { opacity: 0.6; cursor: default; }
+            .xtob-btn.posted:hover { background: transparent; transform: none; }
+        `;
+        document.head.appendChild(style);
+
+        function addButtons() {
+            document.querySelectorAll('article[data-testid="tweet"]').forEach(tweet => {
+                if (tweet.querySelector('.xtob-btn')) return;
+                const link = tweet.querySelector('time')?.closest('a')?.href;
+                if (!link) return;
+
+                const shareBtn = tweet.querySelector('[aria-label*="Share"], [data-testid="share"]');
+                if (!shareBtn) return;
+
+                const btn = document.createElement('div');
+                btn.className = 'xtob-btn' + (repostedTweets[link] ? ' posted' : '');
+                btn.innerHTML = repostedTweets[link] ? '✓' : '🦋';
+                btn.title = repostedTweets[link] ? 'Already posted to Bluesky' : 'Post to Bluesky';
+                btn.onclick = async (e) => {
+                    e.stopPropagation();
+                    e.preventDefault();
+                    if (repostedTweets[link]) return;
+                    btn.textContent = '…';
+                    const success = await crosspostToBluesky(tweet, false);
+                    btn.innerHTML = success ? '✓' : '🦋';
+                    if (success) btn.classList.add('posted');
+                };
+
+                const wrapper = document.createElement('div');
+                wrapper.style.cssText = 'display:inline-flex;align-items:center;margin-left:4px;';
+                wrapper.appendChild(btn);
+                shareBtn.parentElement?.insertAdjacentElement('afterend', wrapper);
+            });
+        }
+
+        setTimeout(addButtons, 1200);
+        new MutationObserver(() => {
+            clearTimeout(window._xtobAdd);
+            window._xtobAdd = setTimeout(addButtons, 400);
+        }).observe(document.body, { childList: true, subtree: true });
+    }
+
+    // ========== CONFIG UI ==========
+    function createConfigUI() {
+        const btn = document.createElement('button');
+        btn.innerHTML = '⚙️ XtoB';
+        btn.style.cssText = `
+            position: fixed; bottom: 20px; right: 20px; z-index: 9999;
+            padding: 8px 14px; background: #1da1f2; color: white;
+            border: none; border-radius: 20px; cursor: pointer;
+            font-size: 14px; box-shadow: 0 2px 8px rgba(0,0,0,0.25);
+        `;
+        btn.onclick = showConfigModal;
+        document.body.appendChild(btn);
+    }
+
+    function showConfigModal() {
+        const modal = document.createElement('div');
+        modal.style.cssText = `
+            position: fixed; inset: 0; background: rgba(0,0,0,0.7); z-index: 10000;
+            display: flex; justify-content: center; align-items: center;
+        `;
+        modal.innerHTML = `
+            <div style="background:#fff;padding:24px;border-radius:12px;max-width:480px;width:92%;color:#111;font-family:system-ui,sans-serif;">
+                <h2 style="margin:0 0 16px;">XtoB Settings v1.9</h2>
+                <div style="margin-bottom:12px;">
+                    <label><input type="radio" name="mode" value="auto" ${config.mode === 'auto' ? 'checked' : ''}> <b>Auto</b> – crosspost on Post + Repost</label>
+                </div>
+                <div style="margin-bottom:16px;">
+                    <label><input type="radio" name="mode" value="button" ${config.mode === 'button' ? 'checked' : ''}> <b>Button</b> – only via 🦋 (recommended)</label>
+                </div>
+                <div style="margin-bottom:10px;">
+                    <label>Handle<br><input type="text" id="handleInput" value="${config.blueskyHandle || ''}" placeholder="user.bsky.social" style="width:100%;padding:6px;box-sizing:border-box;"></label>
+                </div>
+                <div style="margin-bottom:10px;">
+                    <label>App Password<br><input type="password" id="passwordInput" value="" placeholder="Leave blank to keep current" style="width:100%;padding:6px;box-sizing:border-box;"></label>
+                    <div style="font-size:12px;color:#666;margin-top:4px;">Create at bsky.app → Settings → App Passwords</div>
+                </div>
+                <div style="margin-bottom:10px;">
+                    <label><input type="checkbox" id="includeAuthor" ${config.includeAuthor ? 'checked' : ''}> Include @author on reposts</label>
+                </div>
+                <div style="margin-bottom:10px;">
+                    <label><input type="checkbox" id="includeLink" ${config.includeOriginalLink ? 'checked' : ''}> Include original link</label>
+                </div>
+                <div style="margin-bottom:16px;">
+                    <label>Max images <input type="number" id="maxImages" value="${config.maxImages}" min="1" max="4" style="width:50px;"></label>
+                </div>
+                <div style="text-align:right;">
+                    <button id="saveBtn" style="padding:8px 16px;background:#1da1f2;color:#fff;border:none;border-radius:6px;cursor:pointer;">Save</button>
+                    <button id="cancelBtn" style="padding:8px 16px;margin-left:8px;background:#ddd;border:none;border-radius:6px;cursor:pointer;">Cancel</button>
+                </div>
+            </div>
+        `;
+        document.body.appendChild(modal);
+
+        modal.querySelector('#saveBtn').onclick = () => {
+            config.mode = modal.querySelector('input[name="mode"]:checked').value;
+            config.blueskyHandle = modal.querySelector('#handleInput').value.trim();
+            const newPass = modal.querySelector('#passwordInput').value;
+            if (newPass) config.blueskyAppPassword = newPass;
+            config.includeAuthor = modal.querySelector('#includeAuthor').checked;
+            config.includeOriginalLink = modal.querySelector('#includeLink').checked;
+            config.maxImages = Math.min(4, Math.max(1, parseInt(modal.querySelector('#maxImages').value) || 4));
+
+            GM_setValue('xToBConfig', config);
+            if (config.blueskyHandle) GM_setValue('blueskyHandle', config.blueskyHandle);
+            if (newPass) GM_setValue('blueskyPassword', newPass);
+            GM_setValue('blueskySession', null);
+
+            modal.remove();
+            notify('XtoB', 'Settings saved – reloading…');
+            setTimeout(() => location.reload(), 1200);
+        };
+        modal.querySelector('#cancelBtn').onclick = () => modal.remove();
+        modal.onclick = (e) => { if (e.target === modal) modal.remove(); };
+    }
+
+    // ========== INIT ==========
+    console.log('XtoB v1.9.0 loading… mode =', config.mode);
+    createConfigUI();
+    if (config.mode === 'button') {
+        setupButtonMode();
+    } else {
+        setupAutoMode();
+    }
+    console.log('XtoB v1.9.0 ready');
+})();
