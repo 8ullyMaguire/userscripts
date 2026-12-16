@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Auto Like on Repost & Auto Like+Repost on Bookmark (Cross‑Platform)
 // @namespace    https://greasyfork.org/en/users/948789
-// @version      2.2
+// @version      2.3
 // @description  On X, Bluesky, and Mastodon: like when you repost, and like+repost when you bookmark.
 // @match        https://*.x.com/*
 // @match        https://*.twitter.com/*
@@ -36,32 +36,82 @@
 
         twitter: {
             getPostContainer(button) {
-                return button.closest('article[role="article"]');
+                return button.closest('article[role="article"], article');
             },
             isLiked(post) {
-                return !!post.querySelector('[data-testid="unlike"]');
+                if (post.querySelector('[data-testid="unlike"]')) return true;
+                const btn = post.querySelector('[data-engagement-action="like"] button');
+                return !!btn && btn.getAttribute('aria-pressed') === 'true';
+            },
+            isReposted(post) {
+                if (post.querySelector('[data-testid="unretweet"]')) return true;
+                const btn = post.querySelector('[data-engagement-action="retweet"] button');
+                return !!btn && btn.getAttribute('aria-pressed') === 'true';
             },
             like(post) {
-                const likeBtn = post.querySelector('[data-testid="like"]');
-                if (likeBtn) clickElement(likeBtn);
+                const likeBtn = post.querySelector('[data-engagement-action="like"] button') ||
+                    post.querySelector('[data-testid="like"]');
+                if (likeBtn && likeBtn.getAttribute('aria-pressed') !== 'true') clickElement(likeBtn);
             },
             retweet(post) {
-                const retweetBtn = post.querySelector('[data-testid="retweet"]');
+                if (this.isReposted(post)) return;
+                const retweetBtn = post.querySelector('[data-engagement-action="retweet"] button') ||
+                    post.querySelector('[data-testid="retweet"]');
                 if (!retweetBtn) return;
-                retweetBtn.click();
-                setTimeout(() => {
-                    const confirm = document.querySelector('[data-testid="retweetConfirm"]');
-                    if (confirm) confirm.click();
-                }, 300);
+                clickElement(retweetBtn);
+
+                // 2026-12 X UI ("XDS"): the repost button opens a menu with
+                // a "Repost" item (language-independent: it is the item
+                // whose icon is <use href="#icon-repost">) and a "Quote" item.
+                let tries = 0;
+                const findConfirm = () => {
+                    const menu = document.querySelector('[role="menu"]');
+                    if (menu) {
+                        const items = [...menu.querySelectorAll('[role="menuitem"]')];
+                        const repostItem = items.find(i =>
+                            i.querySelector('use[href="#icon-repost"], use[href="#icon-repost-fill"]')) ||
+                            items.find(i => /^(repost|retweet|republicar)$/i.test((i.innerText || '').trim()));
+                        if (repostItem) return repostItem;
+                    }
+                    return document.querySelector('[data-testid="retweetConfirm"]');
+                };
+                const timer = setInterval(() => {
+                    const confirm = findConfirm();
+                    if (confirm) {
+                        clearInterval(timer);
+                        confirm.click();
+                    } else if (++tries > 30) {
+                        clearInterval(timer);
+                    }
+                }, 100);
             },
             setupObserver() {
                 const observer = new MutationObserver((mutations) => {
                     for (const m of mutations) {
-                        if (m.type === 'attributes' && m.attributeName === 'data-testid') {
-                            const target = m.target;
+                        if (m.type !== 'attributes') continue;
+                        const target = m.target;
+                        const actionHost = target.closest('[data-engagement-action]');
+
+                        if (m.attributeName === 'aria-pressed' && actionHost) {
+                            const newVal = target.getAttribute('aria-pressed');
+                            if (newVal !== 'true' || m.oldValue === 'true') continue;
+                            const post = target.closest('article');
+                            if (!post) continue;
+                            const action = actionHost.getAttribute('data-engagement-action');
+                            if (action === 'retweet') {
+                                if (!this.isLiked(post)) this.like(post);
+                            } else if (action === 'bookmark') {
+                                if (!this.isLiked(post)) this.like(post);
+                                if (!this.isReposted(post)) this.retweet(post);
+                            }
+                            continue;
+                        }
+
+                        if (m.attributeName === 'data-testid') {
+                            // Legacy DOM fallback.
                             const oldVal = m.oldValue;
                             const newVal = target.getAttribute('data-testid');
-                            const post = target.closest('article[role="article"]');
+                            const post = target.closest('article');
                             if (!post) continue;
 
                             if (oldVal === 'retweet' && newVal === 'unretweet') {
@@ -77,7 +127,7 @@
                 observer.observe(document.body, {
                     attributes: true,
                     attributeOldValue: true,
-                    attributeFilter: ['data-testid'],
+                    attributeFilter: ['data-testid', 'aria-pressed'],
                     subtree: true
                 });
                 return observer;
