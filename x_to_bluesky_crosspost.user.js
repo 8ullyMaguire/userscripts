@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         XtoB – Auto Crosspost Twitter/X → Bluesky
-// @version      1.9.0
+// @version      1.9.1
 // @description  Auto-crossposts to Bluesky when you POST/REPOST on Twitter/X. High-quality images & videos via GraphQL. Fixed for Firefox.
 // @author       jorvex609
 // @match        https://x.com/*
@@ -345,18 +345,26 @@
     // Fallback DOM extractor (kept for safety)
     function extractTweetDataDOM(tweetElement) {
         try {
-            const text = tweetElement.querySelector('[data-testid="tweetText"]')?.innerText?.trim() || '';
+            // 2026-12 X UI ("XDS") dropped data-testid="tweetText": the tweet
+            // body is the element whose generated id ends in "-text".
+            const text = (tweetElement.querySelector('[data-testid="tweetText"], [id$="-text"]')?.innerText || '').trim();
             let authorHandle = '';
-            const userLink = tweetElement.querySelector('[data-testid="User-Name"] a[href^="/"]');
+            let userLink = tweetElement.querySelector('[data-testid="User-Name"] a[href^="/"]');
+            if (!userLink) {
+                userLink = [...tweetElement.querySelectorAll('a[href^="/"]')].find(a =>
+                    /^\/[A-Za-z0-9_]+$/.test(a.getAttribute('href') || '') &&
+                    (a.innerText || '').includes('@'));
+            }
             if (userLink) {
                 const parts = userLink.getAttribute('href').split('/').filter(Boolean);
                 if (parts.length) authorHandle = '@' + parts[0];
             }
             const timeEl = tweetElement.querySelector('time');
-            const link = timeEl?.closest('a')?.href || '';
+            const link = timeEl?.closest('a')?.href ||
+                tweetElement.querySelector('a[href*="/status/"]')?.href || '';
 
             const images = [];
-            tweetElement.querySelectorAll('[data-testid="tweetPhoto"] img').forEach(img => {
+            tweetElement.querySelectorAll('[data-testid="tweetPhoto"] img, img[src*="pbs.twimg.com/media/"]').forEach(img => {
                 const src = img.src || img.getAttribute('src');
                 if (src && !src.includes('profile_images') && !src.includes('emoji')) {
                     images.push(src.replace(/name=(small|medium|thumb|large|900x900)/, 'name=orig'));
@@ -397,8 +405,81 @@
         return blob;
     }
 
-    // ========== MAIN CROSSPOST ==========
-    async function crosspostToBluesky(content, isNewPost = false) {
+    
+
+// ========== STABLE TWEET IDS / DEDUPLICATION ==========
+
+function statusIdFromLink(link) {
+    return String(link || '').match(/\/status\/(\d+)/)?.[1] || null;
+}
+
+function getTweetStatusId(tweetElement) {
+    const link =
+        tweetElement?.querySelector?.('time')?.closest('a')?.href ||
+        tweetElement?.querySelector?.('a[href*="/status/"]')?.href;
+
+    return statusIdFromLink(link);
+}
+
+// Normalize previously saved URLs so these all identify the same tweet:
+// x.com/author/status/123
+// twitter.com/author/status/123
+// x.com/i/web/status/123
+for (const [key, posted] of Object.entries(repostedTweets)) {
+    if (!posted) continue;
+
+    const id = statusIdFromLink(key);
+    if (id) repostedTweets[`status:${id}`] = true;
+}
+
+function isTweetCrossposted(tweetElement) {
+    const id = getTweetStatusId(tweetElement);
+    return !!(id && repostedTweets[`status:${id}`]);
+}
+
+// Prevent overlapping scans/clicks from posting the same tweet twice.
+const crosspostsInFlight = new Map();
+
+async function crosspostToBluesky(content, isNewPost = false) {
+    if (isNewPost) {
+        return crosspostToBlueskyInternal(content, true);
+    }
+
+    const statusId = getTweetStatusId(content);
+
+    if (!statusId) {
+        return crosspostToBlueskyInternal(content, false);
+    }
+
+    const key = `status:${statusId}`;
+
+    if (repostedTweets[key]) return true;
+    if (crosspostsInFlight.has(key)) {
+        return crosspostsInFlight.get(key);
+    }
+
+    const task = (async () => {
+        const success = await crosspostToBlueskyInternal(content, false);
+
+        if (success) {
+            repostedTweets[key] = true;
+            GM_setValue('repostedTweets', JSON.stringify(repostedTweets));
+        }
+
+        return success;
+    })();
+
+    crosspostsInFlight.set(key, task);
+
+    try {
+        return await task;
+    } finally {
+        crosspostsInFlight.delete(key);
+    }
+}
+
+// ========== MAIN CROSSPOST ==========
+    async function crosspostToBlueskyInternal(content, isNewPost = false) {
         let data;
 
         if (isNewPost) {
@@ -499,49 +580,201 @@
     }
 
     // ========== MODES ==========
-    function setupAutoMode() {
-        function handleTweetButton(btn) {
-            if (btn.dataset.xToBHandled) return;
-            btn.dataset.xToBHandled = 'true';
-            btn.addEventListener('click', () => {
-                setTimeout(async () => {
-                    const modal = btn.closest('[role="dialog"]') || document;
-                    const textarea = modal.querySelector('[data-testid="tweetTextarea_0"], [data-testid="tweetTextarea"]');
-                    const text = textarea?.value?.trim() || textarea?.innerText?.trim() || '';
-                    if (text) await crosspostToBluesky(text, true);
-                }, 350);
-            }, true);
-        }
+    
+function setupAutoMode() {
+    if (config.mode !== 'auto') return;
 
-        function handleRetweetButton(btn) {
-            if (btn.dataset.xToBHandled) return;
-            btn.dataset.xToBHandled = 'true';
-            btn.addEventListener('click', () => {
-                setTimeout(async () => {
-                    const tweet = btn.closest('article[data-testid="tweet"]') || btn.closest('[data-testid="tweet"]');
-                    if (tweet) await crosspostToBluesky(tweet, false);
-                }, 450);
-            }, true);
-        }
+    const TWEET_SELECTOR = 'article';
+    // 2026-12 X UI ("XDS"): no data-testid on the composer. The nav Post
+    // button has id="sidebar-compose-post"; the dialog's submit button is
+    // the primary (bg-btn-primary) button inside [role="dialog"].
+    // Legacy data-testid selectors are kept as fallbacks.
+    const POST_BUTTON_SELECTOR =
+        '#sidebar-compose-post, ' +
+        '[role="dialog"] button[class*="bg-btn-primary"], ' +
+        '[data-testid="tweetButton"], [data-testid="tweetButtonInline"]';
 
-        const observer = new MutationObserver(mutations => {
-            for (const m of mutations) {
-                for (const node of m.addedNodes) {
-                    if (node.nodeType !== 1) continue;
-                    node.querySelectorAll?.('[data-testid="tweetButton"], [data-testid="tweetButtonInline"]').forEach(handleTweetButton);
-                    node.querySelectorAll?.('[data-testid="retweet"], [data-testid="unretweet"]').forEach(handleRetweetButton);
-                    if (node.matches?.('[data-testid="tweetButton"], [data-testid="tweetButtonInline"]')) handleTweetButton(node);
-                    if (node.matches?.('[data-testid="retweet"], [data-testid="unretweet"]')) handleRetweetButton(node);
-                }
-            }
-        });
-        observer.observe(document.body, { childList: true, subtree: true });
+    // X uses these states when the signed-in account has already
+    // reposted or bookmarked a tweet. New UI: each action is wrapped in
+    // [data-engagement-action="retweet|bookmark"] and the inner button's
+    // aria-pressed flips to "true". Legacy data-testid kept as fallback.
+    const ACTIVE_ACTION_SELECTOR =
+        '[data-engagement-action="retweet"] button[aria-pressed="true"], ' +
+        '[data-engagement-action="bookmark"] button[aria-pressed="true"], ' +
+        '[data-testid="unretweet"], [data-testid="removeBookmark"]';
 
-        document.querySelectorAll('[data-testid="tweetButton"], [data-testid="tweetButtonInline"]').forEach(handleTweetButton);
-        document.querySelectorAll('[data-testid="retweet"], [data-testid="unretweet"]').forEach(handleRetweetButton);
+    const handledPostButtons = new WeakSet();
+
+    // One automatic attempt per tweet per page load.
+    // Failed attempts remain eligible after a reload.
+    const attemptedThisVisit = new Set();
+    const queuedIds = new Set();
+    const queue = [];
+
+    let processing = false;
+    let scanTimer = null;
+
+    function hasActiveRepostOrBookmark(tweet) {
+        return !!tweet.querySelector(ACTIVE_ACTION_SELECTOR);
     }
 
-    function setupButtonMode() {
+    function handleTweetButton(btn) {
+        if (handledPostButtons.has(btn)) return;
+        handledPostButtons.add(btn);
+
+        btn.addEventListener('click', () => {
+            if (config.mode !== 'auto') return;
+
+            // Capture before X clears/removes the composer.
+            const scope = btn.closest('[role="dialog"]') || document;
+            const textarea = scope.querySelector(
+                'textarea, [contenteditable="true"], ' +
+                '[data-testid="tweetTextarea_0"], ' +
+                '[data-testid="tweetTextarea"]'
+            );
+
+            const text =
+                textarea?.value?.trim() ||
+                textarea?.innerText?.trim() ||
+                '';
+
+            if (!text) return;
+
+            // Retains the existing text-only new-post behavior.
+            setTimeout(() => {
+                if (config.mode !== 'auto') return;
+
+                crosspostToBluesky(text, true).catch(error => {
+                    console.error('XtoB: New-post crosspost failed', error);
+                });
+            }, 350);
+        }, true);
+    }
+
+    function enqueueTweet(tweet) {
+        if (config.mode !== 'auto') return;
+        if (!hasActiveRepostOrBookmark(tweet)) return;
+
+        const statusId = getTweetStatusId(tweet);
+        if (!statusId) return;
+
+        if (
+            isTweetCrossposted(tweet) ||
+            attemptedThisVisit.has(statusId) ||
+            queuedIds.has(statusId)
+        ) {
+            return;
+        }
+
+        queuedIds.add(statusId);
+
+        queue.push({
+            statusId,
+            element: tweet,
+
+            // Preserve a DOM fallback if X removes or recycles this
+            // timeline article while earlier items are processing.
+            snapshot: tweet.cloneNode(true)
+        });
+
+        void processQueue();
+    }
+
+    async function processQueue() {
+        if (processing || config.mode !== 'auto') return;
+        processing = true;
+
+        try {
+            while (queue.length && config.mode === 'auto') {
+                const item = queue.shift();
+
+                try {
+                    if (repostedTweets[`status:${item.statusId}`]) {
+                        continue;
+                    }
+
+                    const stillSameTweet =
+                        item.element.isConnected &&
+                        getTweetStatusId(item.element) === item.statusId;
+
+                    // If the tweet is still rendered and the user undid
+                    // both actions before processing, skip it.
+                    if (
+                        stillSameTweet &&
+                        !hasActiveRepostOrBookmark(item.element)
+                    ) {
+                        continue;
+                    }
+
+                    if (attemptedThisVisit.has(item.statusId)) continue;
+                    attemptedThisVisit.add(item.statusId);
+
+                    console.log(
+                        'XtoB: Detected reposted/bookmarked tweet:',
+                        item.statusId
+                    );
+
+                    await crosspostToBluesky(item.snapshot, false);
+
+                    // Avoid firing off a burst of requests.
+                    await new Promise(resolve => setTimeout(resolve, 1000));
+                } catch (error) {
+                    console.error(
+                        'XtoB: Automatic crosspost failed:',
+                        item.statusId,
+                        error
+                    );
+                } finally {
+                    queuedIds.delete(item.statusId);
+                }
+            }
+        } finally {
+            processing = false;
+        }
+    }
+
+    function scanPage() {
+        scanTimer = null;
+        if (config.mode !== 'auto') return;
+
+        document.querySelectorAll(POST_BUTTON_SELECTOR)
+            .forEach(handleTweetButton);
+
+        document.querySelectorAll(TWEET_SELECTOR)
+            .forEach(enqueueTweet);
+    }
+
+    function scheduleScan() {
+        // Throttle instead of resetting the timer continuously while
+        // the timeline is loading or scrolling.
+        if (scanTimer !== null) return;
+        scanTimer = setTimeout(scanPage, 400);
+    }
+
+    const observer = new MutationObserver(scheduleScan);
+
+    observer.observe(document.body, {
+        childList: true,
+        subtree: true,
+
+        // Detect retweet -> unretweet and bookmark -> removeBookmark
+        // even when X updates an existing button in place.
+        // aria-pressed is the new-UI state flag on the engagement buttons.
+        attributes: true,
+        attributeFilter: ['data-testid', 'aria-pressed', 'href']
+    });
+
+    // Check again when returning to the tab. This scans the currently
+    // rendered state; it does not force X to refresh server data.
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) scheduleScan();
+    });
+
+    window.addEventListener('focus', scheduleScan);
+
+    scanPage();
+}
+function setupButtonMode() {
         const style = document.createElement('style');
         style.textContent = `
             .xtob-btn {
@@ -557,12 +790,15 @@
         document.head.appendChild(style);
 
         function addButtons() {
-            document.querySelectorAll('article[data-testid="tweet"]').forEach(tweet => {
+            document.querySelectorAll('article').forEach(tweet => {
                 if (tweet.querySelector('.xtob-btn')) return;
-                const link = tweet.querySelector('time')?.closest('a')?.href;
+                const link = tweet.querySelector('time')?.closest('a')?.href ||
+                    tweet.querySelector('a[href*="/status/"]')?.href;
                 if (!link) return;
 
-                const shareBtn = tweet.querySelector('[aria-label*="Share"], [data-testid="share"]');
+                const shareBtn = tweet.querySelector(
+                    '[data-engagement-action="share"], ' +
+                    '[aria-label*="Share"], [data-testid="share"]');
                 if (!shareBtn) return;
 
                 const btn = document.createElement('div');
@@ -574,7 +810,7 @@
                     e.preventDefault();
                     if (repostedTweets[link]) return;
                     btn.textContent = '…';
-                    const success = await crosspostToBluesky(tweet, false);
+                    const success = await crosspostToBlueskyInternal(tweet, false);
                     btn.innerHTML = success ? '✓' : '🦋';
                     if (success) btn.classList.add('posted');
                 };
@@ -617,7 +853,7 @@
             <div style="background:#fff;padding:24px;border-radius:12px;max-width:480px;width:92%;color:#111;font-family:system-ui,sans-serif;">
                 <h2 style="margin:0 0 16px;">XtoB Settings v1.9</h2>
                 <div style="margin-bottom:12px;">
-                    <label><input type="radio" name="mode" value="auto" ${config.mode === 'auto' ? 'checked' : ''}> <b>Auto</b> – crosspost on Post + Repost</label>
+                    <label><input type="radio" name="mode" value="auto" ${config.mode === 'auto' ? 'checked' : ''}> <b>Auto</b> – new posts + detected reposts/bookmarks</label>
                 </div>
                 <div style="margin-bottom:16px;">
                     <label><input type="radio" name="mode" value="button" ${config.mode === 'button' ? 'checked' : ''}> <b>Button</b> – only via 🦋 (recommended)</label>
@@ -669,12 +905,12 @@
     }
 
     // ========== INIT ==========
-    console.log('XtoB v1.9.0 loading… mode =', config.mode);
+    console.log('XtoB v1.9.1 loading… mode =', config.mode);
     createConfigUI();
     if (config.mode === 'button') {
         setupButtonMode();
     } else {
         setupAutoMode();
     }
-    console.log('XtoB v1.9.0 ready');
+    console.log('XtoB v1.9.1 ready');
 })();
