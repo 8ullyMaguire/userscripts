@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         XtoB – Auto Crosspost Twitter/X → Bluesky
-// @version      1.9.1
-// @description  Auto-crossposts to Bluesky when you POST/REPOST on Twitter/X. High-quality images & videos via GraphQL. Fixed for Firefox.
+// @version      1.10.0
+// @description  Auto-crossposts to Bluesky when you POST/REPOST on Twitter/X. Quote tweets post the quoted tweet first, then the quote as a Bluesky quote. High-quality images & videos via GraphQL. Fixed for Firefox.
 // @author       jorvex609
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -39,6 +39,9 @@
     let config = { ...DEFAULT_CONFIG, ...GM_getValue('xToBConfig', {}) };
     let repostedTweets = JSON.parse(GM_getValue('repostedTweets', '{}'));
     let postedNewTweets = JSON.parse(GM_getValue('postedNewTweets', '{}'));
+    // Bluesky strongRefs (uri + cid) of crossposted tweets, keyed by status:<id>,
+    // so a quote tweet can reference the parent's Bluesky post.
+    let postedRefs = JSON.parse(GM_getValue('postedRefs', '{}'));
 
     // ========== GM FETCH (CORS-safe) ==========
     function gmFetch(url, options = {}) {
@@ -174,7 +177,7 @@
         return json.blob;
     }
 
-    async function createBlueskyPost(session, text, images = [], videoBlob = null) {
+    async function createBlueskyPost(session, text, images = [], videoBlob = null, quoteRef = null) {
         const record = {
             $type: 'app.bsky.feed.post',
             text,
@@ -195,17 +198,34 @@
         }
         if (facets.length) record.facets = facets;
 
+        let mediaEmbed = null;
         if (videoBlob) {
-            record.embed = {
+            mediaEmbed = {
                 $type: 'app.bsky.embed.video',
                 video: videoBlob,
                 alt: ''
             };
         } else if (images.length) {
-            record.embed = {
+            mediaEmbed = {
                 $type: 'app.bsky.embed.images',
                 images: images.map(img => ({ alt: '', image: img }))
             };
+        }
+
+        if (quoteRef) {
+            const quoteEmbed = {
+                $type: 'app.bsky.embed.record',
+                record: { uri: quoteRef.uri, cid: quoteRef.cid }
+            };
+            record.embed = mediaEmbed
+                ? {
+                    $type: 'app.bsky.embed.recordWithMedia',
+                    record: quoteEmbed,
+                    media: mediaEmbed
+                }
+                : quoteEmbed;
+        } else if (mediaEmbed) {
+            record.embed = mediaEmbed;
         }
 
         const resp = await gmFetch(`${config.blueskyEndpoint}/com.atproto.repo.createRecord`, {
@@ -307,34 +327,54 @@
         return result?.tweet || result;
     }
 
+    function mediaFromLegacyTweet(tweet) {
+        const medias = tweet.extended_entities?.media || [];
+        const images = [];
+        let videoUrl = null;
+
+        for (const media of medias) {
+            if (media.type === 'photo') {
+                images.push(media.media_url_https + ':orig');
+            } else if ((media.type === 'video' || media.type === 'animated_gif') && !videoUrl) {
+                const variants = (media.video_info?.variants || [])
+                    .filter(v => v.content_type === 'video/mp4')
+                    .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+                if (variants.length) videoUrl = variants[0].url;
+            }
+        }
+        return { images, videoUrl };
+    }
+
+    function parseTweetResult(result, fallbackStatusId = null, depth = 2) {
+        if (!result) return null;
+        const tweet = result.legacy || result;
+        if (!tweet || typeof tweet !== 'object') return null;
+
+        const user = result.core?.user_results?.result?.legacy;
+        const statusId = result.rest_id || fallbackStatusId || null;
+        const { images, videoUrl } = mediaFromLegacyTweet(tweet);
+        const quotedResult = result.quoted_status_result?.result;
+        const quoted = (quotedResult && depth > 0)
+            ? parseTweetResult(quotedResult, null, depth - 1)
+            : null;
+
+        return {
+            statusId,
+            text: ((tweet.full_text || tweet.text || '') + '').replace(/\s*https:\/\/t\.co\/\w+/g, '').trim(),
+            author: user?.screen_name ? '@' + user.screen_name : '',
+            link: statusId ? `https://x.com/i/web/status/${statusId}` : '',
+            images: images.slice(0, config.maxImages),
+            videoUrl,
+            quoted
+        };
+    }
+
     async function getBestMedia(statusId, fallbackElement = null) {
         try {
             const json = await fetchTweetJson(statusId);
-            const tweet = json.legacy || json;
-            const user = json.core?.user_results?.result?.legacy;
-            const medias = tweet.extended_entities?.media || [];
-
-            const images = [];
-            let videoUrl = null;
-
-            for (const media of medias) {
-                if (media.type === 'photo') {
-                    images.push(media.media_url_https + ':orig');
-                } else if ((media.type === 'video' || media.type === 'animated_gif') && !videoUrl) {
-                    const variants = (media.video_info?.variants || [])
-                        .filter(v => v.content_type === 'video/mp4')
-                        .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
-                    if (variants.length) videoUrl = variants[0].url;
-                }
-            }
-
-            return {
-                text: (tweet.full_text || '').replace(/\s*https:\/\/t\.co\/\w+/g, '').trim(),
-                author: user?.screen_name ? '@' + user.screen_name : '',
-                link: `https://x.com/i/web/status/${statusId}`,
-                images: images.slice(0, config.maxImages),
-                videoUrl
-            };
+            const parsed = parseTweetResult(json, statusId);
+            if (!parsed) throw new Error('Empty tweet result');
+            return parsed;
         } catch (e) {
             console.warn('XtoB: GraphQL failed, falling back to DOM', e);
             if (fallbackElement) return extractTweetDataDOM(fallbackElement);
@@ -360,8 +400,7 @@
                 if (parts.length) authorHandle = '@' + parts[0];
             }
             const timeEl = tweetElement.querySelector('time');
-            const link = timeEl?.closest('a')?.href ||
-                tweetElement.querySelector('a[href*="/status/"]')?.href || '';
+            const link = timeEl?.closest('a')?.href || getMainStatusLink(tweetElement) || '';
 
             const images = [];
             tweetElement.querySelectorAll('[data-testid="tweetPhoto"] img, img[src*="pbs.twimg.com/media/"]').forEach(img => {
@@ -413,12 +452,40 @@ function statusIdFromLink(link) {
     return String(link || '').match(/\/status\/(\d+)/)?.[1] || null;
 }
 
-function getTweetStatusId(tweetElement) {
-    const link =
-        tweetElement?.querySelector?.('time')?.closest('a')?.href ||
-        tweetElement?.querySelector?.('a[href*="/status/"]')?.href;
+// On quote-tweet pages the quoted tweet's /status/ link can precede the main
+// tweet's link in document order. Prefer the status link whose author matches
+// the article's first (main) author handle; only then fall back.
+function getTweetAuthorHandle(tweetElement) {
+    const userLink = tweetElement?.querySelector?.('[data-testid="User-Name"] a[href^="/"]') ||
+        [...(tweetElement?.querySelectorAll?.('a[href^="/"]') || [])].find(a =>
+            /^\/[A-Za-z0-9_]+$/.test(a.getAttribute('href') || '') &&
+            (a.innerText || '').includes('@'));
+    if (!userLink) return '';
+    const parts = (userLink.getAttribute('href') || '').split('/').filter(Boolean);
+    return parts.length ? parts[0].toLowerCase() : '';
+}
 
-    return statusIdFromLink(link);
+function getMainStatusLink(tweetElement) {
+    const links = [...(tweetElement?.querySelectorAll?.('a[href*="/status/"]') || [])];
+    const statusLinks = links
+        .map(a => ({ href: a.href || a.getAttribute('href') || '', text: (a.innerText || '').trim() }))
+        .filter(x => /\/status\/\d+\/?$/.test(new URL(x.href, location.origin).pathname));
+    if (!statusLinks.length) return '';
+
+    const author = getTweetAuthorHandle(tweetElement);
+    if (author) {
+        const own = statusLinks.find(x =>
+            (new URL(x.href, location.origin).pathname.split('/').filter(Boolean)[0] || '').toLowerCase() === author);
+        if (own) return own.href;
+    }
+    // Fallback: timestamp-looking link, else first status link.
+    const timed = statusLinks.find(x => /[·•]|:\d{2}\s*(AM|PM)?|\b(19|20)\d{2}\b/i.test(x.text));
+    return (timed || statusLinks[0]).href;
+}
+
+function getTweetStatusId(tweetElement) {
+    const timeLink = tweetElement?.querySelector?.('time')?.closest?.('a')?.href;
+    return statusIdFromLink(timeLink || getMainStatusLink(tweetElement));
 }
 
 // Normalize previously saved URLs so these all identify the same tweet:
@@ -439,6 +506,91 @@ function isTweetCrossposted(tweetElement) {
 
 // Prevent overlapping scans/clicks from posting the same tweet twice.
 const crosspostsInFlight = new Map();
+
+function rememberPostedRef(data, ref) {
+    const sid = data?.statusId || statusIdFromLink(data?.link);
+    if (sid && ref?.uri && ref?.cid) {
+        postedRefs[`status:${sid}`] = { uri: ref.uri, cid: ref.cid };
+        GM_setValue('postedRefs', JSON.stringify(postedRefs));
+    }
+}
+
+function rememberCrossposted(data, ref) {
+    rememberPostedRef(data, ref);
+    const sid = data?.statusId || statusIdFromLink(data?.link);
+    if (data?.link) repostedTweets[data.link] = true;
+    if (sid) repostedTweets[`status:${sid}`] = true;
+    GM_setValue('repostedTweets', JSON.stringify(repostedTweets));
+}
+
+async function uploadMediaForData(session, data) {
+    const uploadedImages = [];
+    for (const imgUrl of (data.images || []).slice(0, config.maxImages)) {
+        try {
+            const blob = await fetchMediaBlob(imgUrl);
+            if (blob.size > 2_000_000) {
+                console.warn('XtoB: image > 2 MB, skipping');
+                continue;
+            }
+            uploadedImages.push(await uploadBlob(session, blob));
+        } catch (e) {
+            console.warn('XtoB: image upload failed', imgUrl, e.message);
+        }
+    }
+
+    let videoBlob = null;
+    if (data.videoUrl && uploadedImages.length === 0) {
+        try {
+            console.log('XtoB: fetching video…');
+            const blob = await fetchMediaBlob(data.videoUrl);
+            const sizeMb = (blob.size / 1024 / 1024).toFixed(1);
+            console.log(`XtoB: video ${sizeMb} MB`);
+
+            if (blob.size <= 100 * 1024 * 1024) {
+                const typed = blob.type?.startsWith('video/') ? blob : new Blob([blob], { type: 'video/mp4' });
+                videoBlob = await uploadBlob(session, typed);
+                console.log('XtoB: video uploaded');
+            }
+        } catch (e) {
+            console.warn('XtoB: video failed (non-fatal)', e.message);
+        }
+    }
+    return { uploadedImages, videoBlob };
+}
+
+async function postTweetData(session, data, quoteRef = null) {
+    const postText = formatPostText(data.text, data.author, data.link);
+    if (!postText.trim() && !(data.images || []).length && !data.videoUrl) return null;
+    const { uploadedImages, videoBlob } = await uploadMediaForData(session, data);
+    const result = await createBlueskyPost(session, postText, uploadedImages, videoBlob, quoteRef);
+    rememberPostedRef(data, result);
+    return result;
+}
+
+// Post the quoted ("parent") tweet first and return its Bluesky strongRef,
+// reusing an earlier crosspost if we already have one.
+async function ensureQuotedParent(session, parentData, depth = 0) {
+    if (!parentData || depth > 2) return null;
+    const sid = parentData.statusId || statusIdFromLink(parentData.link);
+    if (!sid) return null;
+
+    const cached = postedRefs[`status:${sid}`];
+    if (cached?.uri && cached?.cid) return { uri: cached.uri, cid: cached.cid };
+
+    let parentQuoteRef = null;
+    if (parentData.quoted) {
+        try {
+            parentQuoteRef = await ensureQuotedParent(session, parentData.quoted, depth + 1);
+        } catch (e) {
+            console.warn('XtoB: nested quoted tweet failed; posting parent without quote', e);
+        }
+    }
+
+    const ref = await postTweetData(session, parentData, parentQuoteRef);
+    if (!ref) return null;
+    rememberCrossposted(parentData, ref);
+    return { uri: ref.uri, cid: ref.cid };
+}
 
 async function crosspostToBluesky(content, isNewPost = false) {
     if (isNewPost) {
@@ -485,15 +637,7 @@ async function crosspostToBluesky(content, isNewPost = false) {
         if (isNewPost) {
             data = { text: content, author: '', link: '', images: [], videoUrl: null };
         } else {
-            // Try to get status id
-            let statusId = null;
-            const link = content.querySelector?.('time')?.closest('a')?.href ||
-                         content.querySelector?.('a[href*="/status/"]')?.href;
-            if (link) {
-                const m = link.match(/status\/(\d+)/);
-                if (m) statusId = m[1];
-            }
-
+            const statusId = getTweetStatusId(content);
             if (statusId) {
                 data = await getBestMedia(statusId, content);
             } else {
@@ -526,48 +670,27 @@ async function crosspostToBluesky(content, isNewPost = false) {
             const session = await getSession();
             if (!session) throw new Error('No Bluesky session');
 
-            // Upload images
-            const uploadedImages = [];
-            for (const imgUrl of (data.images || []).slice(0, config.maxImages)) {
+            // Quote tweets: post the quoted (@) parent tweet first, then this
+            // tweet as a Bluesky quote of that parent's post. This preserves
+            // the quote direction from X (main tweet quotes parent).
+            let quoteRef = null;
+            if (!isNewPost && data.quoted) {
                 try {
-                    const blob = await fetchMediaBlob(imgUrl);
-                    if (blob.size > 2_000_000) {
-                        console.warn('XtoB: image > 2 MB, skipping');
-                        continue;
-                    }
-                    uploadedImages.push(await uploadBlob(session, blob));
+                    quoteRef = await ensureQuotedParent(session, data.quoted);
+                    if (quoteRef) console.log('XtoB: quoted parent posted, embedding in quote post');
                 } catch (e) {
-                    console.warn('XtoB: image upload failed', imgUrl, e.message);
+                    console.warn('XtoB: quoted tweet failed; posting quote tweet without embed', e);
                 }
             }
 
-            // Upload video (simple method)
-            let videoBlob = null;
-            if (data.videoUrl && uploadedImages.length === 0) {
-                try {
-                    console.log('XtoB: fetching video…');
-                    const blob = await fetchMediaBlob(data.videoUrl);
-                    const sizeMb = (blob.size / 1024 / 1024).toFixed(1);
-                    console.log(`XtoB: video ${sizeMb} MB`);
-
-                    if (blob.size <= 100 * 1024 * 1024) {
-                        const typed = blob.type?.startsWith('video/') ? blob : new Blob([blob], { type: 'video/mp4' });
-                        videoBlob = await uploadBlob(session, typed);
-                        console.log('XtoB: video uploaded');
-                    }
-                } catch (e) {
-                    console.warn('XtoB: video failed (non-fatal)', e.message);
-                }
-            }
-
-            await createBlueskyPost(session, postText, uploadedImages, videoBlob);
+            const { uploadedImages, videoBlob } = await uploadMediaForData(session, data);
+            const result = await createBlueskyPost(session, postText, uploadedImages, videoBlob, quoteRef);
 
             if (isNewPost) {
                 postedNewTweets[postId] = true;
                 GM_setValue('postedNewTweets', JSON.stringify(postedNewTweets));
-            } else if (data.link) {
-                repostedTweets[data.link] = true;
-                GM_setValue('repostedTweets', JSON.stringify(repostedTweets));
+            } else {
+                rememberCrossposted(data, result);
             }
 
             notify('XtoB', 'Posted to Bluesky ✓');
@@ -792,9 +915,11 @@ function setupButtonMode() {
         function addButtons() {
             document.querySelectorAll('article').forEach(tweet => {
                 if (tweet.querySelector('.xtob-btn')) return;
-                const link = tweet.querySelector('time')?.closest('a')?.href ||
-                    tweet.querySelector('a[href*="/status/"]')?.href;
+                const statusId = getTweetStatusId(tweet);
+                const link = statusId ? `https://x.com/i/web/status/${statusId}` : getMainStatusLink(tweet);
                 if (!link) return;
+                const isPosted = () => !!(repostedTweets[link] ||
+                    (statusId && repostedTweets[`status:${statusId}`]));
 
                 const shareBtn = tweet.querySelector(
                     '[data-engagement-action="share"], ' +
@@ -802,13 +927,13 @@ function setupButtonMode() {
                 if (!shareBtn) return;
 
                 const btn = document.createElement('div');
-                btn.className = 'xtob-btn' + (repostedTweets[link] ? ' posted' : '');
-                btn.innerHTML = repostedTweets[link] ? '✓' : '🦋';
-                btn.title = repostedTweets[link] ? 'Already posted to Bluesky' : 'Post to Bluesky';
+                btn.className = 'xtob-btn' + (isPosted() ? ' posted' : '');
+                btn.innerHTML = isPosted() ? '✓' : '🦋';
+                btn.title = isPosted() ? 'Already posted to Bluesky' : 'Post to Bluesky';
                 btn.onclick = async (e) => {
                     e.stopPropagation();
                     e.preventDefault();
-                    if (repostedTweets[link]) return;
+                    if (isPosted()) return;
                     btn.textContent = '…';
                     const success = await crosspostToBlueskyInternal(tweet, false);
                     btn.innerHTML = success ? '✓' : '🦋';
@@ -851,7 +976,7 @@ function setupButtonMode() {
         `;
         modal.innerHTML = `
             <div style="background:#fff;padding:24px;border-radius:12px;max-width:480px;width:92%;color:#111;font-family:system-ui,sans-serif;">
-                <h2 style="margin:0 0 16px;">XtoB Settings v1.9</h2>
+                <h2 style="margin:0 0 16px;">XtoB Settings v1.10</h2>
                 <div style="margin-bottom:12px;">
                     <label><input type="radio" name="mode" value="auto" ${config.mode === 'auto' ? 'checked' : ''}> <b>Auto</b> – new posts + detected reposts/bookmarks</label>
                 </div>
@@ -905,12 +1030,12 @@ function setupButtonMode() {
     }
 
     // ========== INIT ==========
-    console.log('XtoB v1.9.1 loading… mode =', config.mode);
+    console.log('XtoB v1.10.0 loading… mode =', config.mode);
     createConfigUI();
     if (config.mode === 'button') {
         setupButtonMode();
     } else {
         setupAutoMode();
     }
-    console.log('XtoB v1.9.1 ready');
+    console.log('XtoB v1.10.0 ready');
 })();
