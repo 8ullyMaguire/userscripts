@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Auto Like on Repost & Auto Like+Repost on Bookmark (Cross‑Platform)
 // @namespace    https://greasyfork.org/en/users/948789
-// @version      2.3
+// @version      2.4
 // @description  On X, Bluesky, and Mastodon: like when you repost, and like+repost when you bookmark.
 // @match        https://*.x.com/*
 // @match        https://*.twitter.com/*
@@ -135,16 +135,23 @@
         },
 
         bluesky: {
+            repostButton(post) {
+                // Bluesky's current DOM no longer puts data-testid="repostBtn"
+                // on the repost button; it is the button wrapping repostCount.
+                return post.querySelector('[data-testid="repostBtn"]') ||
+                    post.querySelector('[data-testid="repostCount"]')?.closest('button') ||
+                    null;
+            },
             getPostContainer(button) {
-                return button.closest('[data-testid="feedItem"]');
+                return button.closest('[data-testid="feedItem"], [data-testid^="feedItem-by-"]');
             },
             isLiked(post) {
                 const btn = post.querySelector('[data-testid="likeBtn"]');
                 return btn && btn.getAttribute('aria-pressed') === 'true';
             },
             isReposted(post) {
-                const btn = post.querySelector('[data-testid="repostBtn"]');
-                return btn && btn.getAttribute('aria-pressed') === 'true';
+                const btn = this.repostButton(post);
+                return !!btn && btn.getAttribute('aria-pressed') === 'true';
             },
             isBookmarked(post) {
                 const btn = post.querySelector('[data-testid="postBookmarkBtn"]');
@@ -162,7 +169,8 @@
                             if (!post) return;
 
                             // Determine which button was pressed
-                            const isRepost = btn.matches('[data-testid="repostBtn"]');
+                            const isRepost = btn.matches('[data-testid="repostBtn"]') ||
+                                !!btn.querySelector('[data-testid="repostCount"]');
                             const isBookmark = btn.matches('[data-testid="postBookmarkBtn"]');
 
                             if (isRepost && !this.isLiked(post)) {
@@ -171,7 +179,7 @@
                             else if (isBookmark) {
                                 if (!this.isLiked(post)) this.like(post);
                                 if (!this.isReposted(post)) {
-                                    const repostBtn = post.querySelector('[data-testid="repostBtn"]');
+                                    const repostBtn = this.repostButton(post);
                                     if (repostBtn) clickElement(repostBtn);
                                 }
                             }
@@ -179,18 +187,32 @@
                     }
                 });
 
-                // Watch all existing and future repost & bookmark buttons
-                const targets = document.querySelectorAll('[data-testid="repostBtn"], [data-testid="postBookmarkBtn"]');
-                targets.forEach(el => observer.observe(el, { attributes: true, attributeFilter: ['aria-pressed'] }));
+                // Watch all existing and future repost & bookmark buttons.
+                // The repost button is located through its repostCount child
+                // because Bluesky dropped data-testid="repostBtn".
+                const tracked = new WeakSet();
+                const trackTargets = () => {
+                    const targets = new Set(
+                        document.querySelectorAll('[data-testid="repostBtn"], [data-testid="postBookmarkBtn"]')
+                    );
+                    document.querySelectorAll('[data-testid="repostCount"]').forEach(c => {
+                        const b = c.closest('button');
+                        if (b) targets.add(b);
+                    });
+                    targets.forEach(el => {
+                        if (tracked.has(el)) return;
+                        tracked.add(el);
+                        observer.observe(el, { attributes: true, attributeFilter: ['aria-pressed'] });
+                    });
+                };
+                trackTargets();
 
                 // Also observe dynamically added buttons
                 const docObserver = new MutationObserver((mutations) => {
                     for (const m of mutations) {
-                        for (const node of m.addedNodes) {
-                            if (node.nodeType === 1) {
-                                const btns = node.querySelectorAll?.('[data-testid="repostBtn"], [data-testid="postBookmarkBtn"]') || [];
-                                btns.forEach(el => observer.observe(el, { attributes: true, attributeFilter: ['aria-pressed'] }));
-                            }
+                        if (m.addedNodes && m.addedNodes.length) {
+                            trackTargets();
+                            break;
                         }
                     }
                 });
