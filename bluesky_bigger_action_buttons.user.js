@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bluesky - Bigger Action Buttons
 // @namespace    http://tampermonkey.net/
-// @version      1.0
+// @version      1.1
 // @description  Increases clickable area of reply, repost, like, share, bookmark & more buttons
 // @author       You
 // @match        https://bsky.app/*
@@ -23,9 +23,12 @@
 
     // Build CSS rule
     const css = `
-        /* Target all action buttons by their data-testid */
+        /* Target all action buttons by their data-testid.
+           Bluesky dropped data-testid="repostBtn"; the repost button is the
+           button wrapping [data-testid="repostCount"], matched with :has(). */
         button[data-testid="replyBtn"],
         button[data-testid="repostBtn"],
+        button:has([data-testid="repostCount"]),
         button[data-testid="likeBtn"],
         button[data-testid="postShareBtn"],
         button[data-testid="postDropdownBtn"],
