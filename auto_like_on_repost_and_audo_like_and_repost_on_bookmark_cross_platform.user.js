@@ -1,12 +1,12 @@
 // ==UserScript==
 // @name         Auto Like on Repost & Auto Like+Repost on Bookmark (Cross‑Platform)
 // @namespace    https://greasyfork.org/en/users/948789
-// @version      2.4
+// @version      2.4.1
 // @description  On X, Bluesky, and Mastodon: like when you repost, and like+repost when you bookmark.
 // @match        https://*.x.com/*
 // @match        https://*.twitter.com/*
 // @match        https://*.bsky.app/*
-// @match        https://*.mastodon.*/*
+// @include      /^https:\/\/[^/]*mastodon[^/]*\//
 // @match        https://*/@*/*
 // @grant        none
 // ==/UserScript==
