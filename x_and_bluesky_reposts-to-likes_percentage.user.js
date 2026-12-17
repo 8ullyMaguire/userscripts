@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X/Twitter & Bluesky Reposts-to-Likes Percentage
 // @namespace    https://example.com/repost-like-percentage
-// @version      2.0.0
+// @version      2.1.0
 // @description  Show reposts as a percentage of likes on X/Twitter (x.com) and Bluesky (bsky.app) by appending a parenthesized percentage next to the repost count.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -61,11 +61,17 @@
                         return el;
                     }
                 } else if (isTwitter) {
-                    // For X/Twitter, look for the action bar container
+                    // For X/Twitter, look for the action bar container.
+                    // 2026-12 X UI ("XDS"): actions live under
+                    // [data-engagement-action="retweet|like"] buttons with
+                    // no data-testid; legacy selectors kept as fallback.
                     const hasRetweet =
+                        el.querySelector('[data-engagement-action="retweet"]') ||
                         el.querySelector('[data-testid="retweet"]') ||
                         el.querySelector('[data-testid="unretweet"]');
-                    const hasLike = el.querySelector('[data-testid="like"]') ||
+                    const hasLike =
+                        el.querySelector('[data-engagement-action="like"]') ||
+                        el.querySelector('[data-testid="like"]') ||
                         el.querySelector('[data-testid="unlike"]');
                     if (hasRetweet && hasLike) {
                         return el;
@@ -79,20 +85,26 @@
 
     // Get the count elements for X/Twitter
     function getTwitterCounts(container) {
-        const retweetBtn = container.querySelector('[data-testid="retweet"]') ||
+        const retweetBtn = container.querySelector('[data-engagement-action="retweet"] button') ||
+            container.querySelector('[data-testid="retweet"]') ||
             container.querySelector('[data-testid="unretweet"]');
-        const likeBtn = container.querySelector('[data-testid="like"]') ||
+        const likeBtn = container.querySelector('[data-engagement-action="like"] button') ||
+            container.querySelector('[data-testid="like"]') ||
             container.querySelector('[data-testid="unlike"]');
 
         if (!retweetBtn || !likeBtn) return null;
 
-        // Find the count spans within these buttons
-        const retweetCountEl = retweetBtn.querySelector(
-            'span[data-testid="app-text-transition-container"] span span',
-        );
-        const likeCountEl = likeBtn.querySelector(
-            'span[data-testid="app-text-transition-container"] span span',
-        );
+        // Find the count spans within these buttons.
+        // New UI: <span class="x-animated-count-visual">8</span>
+        // Legacy UI: span[data-testid="app-text-transition-container"] span span
+        const retweetCountEl = retweetBtn.querySelector(".x-animated-count-visual") ||
+            retweetBtn.querySelector(
+                'span[data-testid="app-text-transition-container"] span span',
+            );
+        const likeCountEl = likeBtn.querySelector(".x-animated-count-visual") ||
+            likeBtn.querySelector(
+                'span[data-testid="app-text-transition-container"] span span',
+            );
 
         if (!retweetCountEl || !likeCountEl) return null;
 
@@ -200,13 +212,15 @@
         } else if (isTwitter) {
             // For Twitter, find retweet buttons and their count elements
             const retweetBtns = document.querySelectorAll(
+                '[data-engagement-action="retweet"] button, ' +
                 '[data-testid="retweet"], [data-testid="unretweet"]',
             );
             repostEls = [];
             retweetBtns.forEach((btn) => {
-                const countEl = btn.querySelector(
-                    'span[data-testid="app-text-transition-container"] span span',
-                );
+                const countEl = btn.querySelector(".x-animated-count-visual") ||
+                    btn.querySelector(
+                        'span[data-testid="app-text-transition-container"] span span',
+                    );
                 if (countEl) repostEls.push(countEl);
             });
         } else {
